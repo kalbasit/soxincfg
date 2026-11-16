@@ -27,6 +27,9 @@ let
       # The AeroSpace whose windows the layout holds. Saving waits for the
       # restore, else it would save every window on one workspace.
       restored="$state/restored"
+      # The layout of the AeroSpace before this one, kept from saving so a
+      # restore that missed windows can run again.
+      previous="$state/windows.restart"
       mkdir -p "$state"
 
       # AeroSpace runs the restore and the save on a workspace change as its
@@ -50,22 +53,48 @@ let
           sleep 0.2
         done
 
+        pid="$(server)" || true
+        if [[ -f "$layout" && "$(cat "$restored" 2>/dev/null)" != "$pid" ]]; then
+          cp -p "$layout" "$previous"
+        fi
+
         # Window ids start over at boot, so a layout from before it is
         # another session's.
         boot="$(/usr/sbin/sysctl -n kern.boottime | sed -E 's/.*sec = ([0-9]+).*/\1/')"
-        if [[ -f "$layout" ]] && (($(stat -c %Y "$layout") > boot)); then
-          declare -A current=()
-          while IFS='|' read -r id ws; do
-            current[$id]="$ws"
-          done < <(aerospace list-windows --all --format '%{window-id}|%{workspace}')
-
+        if [[ -f "$previous" ]] && (($(stat -c %Y "$previous") > boot)); then
+          declare -A wanted=()
           {
             read -r focused
             while IFS='|' read -r id ws; do
-              [[ -n "''${current[$id]:-}" && "''${current[$id]}" != "$ws" ]] || continue
-              aerospace move-node-to-workspace --window-id "$id" "$ws" || true
+              wanted[$id]="$ws"
             done
-          } <"$layout"
+          } <"$previous"
+
+          # AeroSpace finds the windows after its command server is up, so
+          # keep placing them until each is placed or none has shown up for
+          # 3s; a window closed meanwhile never shows up.
+          seen=0
+          quiet=0
+          for _ in $(seq 60); do
+            count=0
+            while IFS='|' read -r id ws; do
+              count=$((count + 1))
+              [[ -n "''${wanted[$id]:-}" ]] || continue
+              if [[ "$ws" != "''${wanted[$id]}" ]]; then
+                aerospace move-node-to-workspace --window-id "$id" "''${wanted[$id]}" || true
+              fi
+              unset "wanted[$id]"
+            done < <(aerospace list-windows --all --format '%{window-id}|%{workspace}')
+            ((''${#wanted[@]})) || break
+            if ((count > seen)); then
+              seen=$count
+              quiet=0
+            else
+              quiet=$((quiet + 1))
+            fi
+            ((quiet < 6)) || break
+            sleep 0.5
+          done
           [[ -z "$focused" ]] || aerospace workspace "$focused" || true
         fi
 
