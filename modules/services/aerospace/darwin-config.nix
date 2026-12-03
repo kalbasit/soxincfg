@@ -50,17 +50,36 @@ let
       # manager where home-manager and nix-darwin install it.
       PATH="$PATH:/etc/profiles/per-user/$(id -un)/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin"
 
+      # The story list can be slow, such as over ssh, so the picker shows the
+      # list cached by the last run and refreshes it in the background for
+      # the next one. Only the first run, without a cache, waits for it. A
+      # list that fails or takes longer than 5 seconds, such as one over a
+      # stale ssh connection, leaves the cache as it was.
+      cache="''${XDG_CACHE_HOME:-$HOME/.cache}/aerospace-story/stories"
+      refresh_stories() {
+        command -v ${storyListBin} >/dev/null || return 0
+        mkdir -p "$(dirname "$cache")"
+        local tmp
+        tmp="$(mktemp "$cache.XXXXXX")"
+        if timeout 5 ${storyList} >"$tmp"${stderrRedirect}; then
+          mv -f "$tmp" "$cache"
+        else
+          rm -f "$tmp"
+        fi
+      }
+      if [[ -f "$cache" ]]; then
+        refresh_stories </dev/null >/dev/null 2>&1 &
+      else
+        refresh_stories || true
+      fi
+
       # The stories, most recently active first, then the other workspaces.
       # A workspace with windows is marked open, a story shows its age. swm
       # prints its lists on stderr, and lines with spaces are its errors;
-      # maktab prints its list alone on stdout. A list that takes longer than
-      # 5 seconds, such as one over a stale ssh connection, is dropped and
-      # the picker shows the workspaces alone.
+      # maktab prints its list alone on stdout.
       candidates() {
         local stories=""
-        if command -v ${storyListBin} >/dev/null; then
-          stories="$(timeout 5 ${storyList}${stderrRedirect} || true)"
-        fi
+        [[ ! -f "$cache" ]] || stories="$(<"$cache")"
         awk -F '\t' \
           -v now="$(date +%s)" \
           -v profile=${lib.escapeShellArg cfg.storyProfile} \
