@@ -63,7 +63,9 @@ in
 
   config = mkIf cfg.enable (mkMerge [
     {
-      home.file.".less".source =
+      # less reads the lesskey source format itself (since less 582), from
+      # $XDG_CONFIG_HOME/lesskey; nixpkgs' less no longer ships lesskey.
+      xdg.configFile."lesskey".source =
         let
           less-key = pkgs.writeText "less-key" (
             ''
@@ -74,9 +76,7 @@ in
             + optionalString (keyboardLayout == "fr-bepo") bepoKeybindings
           );
         in
-        pkgs.runCommand "less-config" { preferLocalBuild = true; } ''
-          ${pkgs.less}/bin/lesskey -o $out ${less-key}
-        '';
+        less-key;
     }
   ]);
 }
