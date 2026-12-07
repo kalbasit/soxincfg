@@ -98,7 +98,8 @@ in
         local secrets_dirs=("/run/secrets" "${config.xdg.configHome}/sops-nix/secrets")
 
         for secret_dir in "''${secrets_dirs[@]}"; do
-          if [[ -d "$secret_dir" ]]; then
+          # /run/secrets is root-only; this runs as the user, so skip unreadable dirs.
+          if [[ -d "$secret_dir" && -r "$secret_dir" && -x "$secret_dir" ]]; then
             secrets_found=1
             runPostForSecrets "$secret_dir"
           fi
