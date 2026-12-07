@@ -44,7 +44,7 @@ in
       nix-zsh-completions
       unzip
     ]
-    ++ (optionals stdenv.isLinux [
+    ++ (optionals stdenv.hostPlatform.isLinux [
       #
       # Linux applications
       #
