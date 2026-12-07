@@ -87,7 +87,7 @@ let
     bind -r O resize-pane -R 5
   '';
 
-  copyPaste = optionalString pkgs.stdenv.isLinux ''
+  copyPaste = optionalString pkgs.stdenv.hostPlatform.isLinux ''
     # copy/paste to system clipboard
     bind-key C-p run "${pkgs.tmux}/bin/tmux save-buffer - | ${pkgs.gist}/bin/gist -f tmux.sh-session --no-private | ${pkgs.xsel}/bin/xsel --clipboard -i && ${pkgs.libnotify}/bin/notify-send -a Tmux 'Buffer saved as public gist' 'Tmux buffer was saved as Gist, URL in clipboard' --icon=dialog-information"
     bind-key C-g run "${pkgs.tmux}/bin/tmux save-buffer - | ${pkgs.gist}/bin/gist -f tmux.sh-session --private | ${pkgs.xsel}/bin/xsel --clipboard -i && ${pkgs.libnotify}/bin/notify-send -a Tmux 'Buffer saved as private gist' 'Tmux buffer was saved as Gist, URL in clipboard' --icon=dialog-information"
@@ -179,12 +179,12 @@ in
     escapeTime = 0;
     historyLimit = 10000;
     keyMode = "vi";
-    secureSocket = pkgs.stdenv.isLinux;
+    secureSocket = pkgs.stdenv.hostPlatform.isLinux;
 
     terminal =
-      if pkgs.stdenv.isLinux then
+      if pkgs.stdenv.hostPlatform.isLinux then
         "tmux-256color"
-      else if pkgs.stdenv.isDarwin then
+      else if pkgs.stdenv.hostPlatform.isDarwin then
         "screen-256color"
       else
         "screen";

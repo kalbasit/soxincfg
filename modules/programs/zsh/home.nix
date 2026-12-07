@@ -52,7 +52,7 @@ let
             --subst-var-by xmllint_bin ${getBin libxml2Python}/bin/xmllint
         ''
 
-        (optionalString stdenv.isLinux ''
+        (optionalString stdenv.hostPlatform.isLinux ''
           substituteInPlace $out/mkfs.enc \
             --subst-var-by cryptsetup_bin ${getBin cryptsetup}/bin/cryptsetup \
             --subst-var-by mkfs_ext2_bin ${getBin e2fsprogs}/bin/mkfs.ext2
@@ -70,7 +70,7 @@ let
             --subst-var-by pamu2fcfg_bin ${getBin pam_u2f}/bin/pamu2fcfg
         '')
 
-        (optionalString stdenv.isDarwin ''
+        (optionalString stdenv.hostPlatform.isDarwin ''
           rm -f $out/mkfs.enc $out/mount.enc $out/umount.enc $out/register_u2f
         '')
       ];
@@ -98,7 +98,7 @@ let
         fi
       ''
 
-      (optionalString stdenv.isLinux ''
+      (optionalString stdenv.hostPlatform.isLinux ''
         # are we running on ChromeOS
         if grep -q '^ID=debian$' /etc/os-release; then
           # workaround an issue preventing mount of /proc in user namespace
