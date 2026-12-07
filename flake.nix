@@ -51,9 +51,9 @@
       };
     };
 
-    # Soxin v2: Soxin's layer on Clan. Local while v2 is unpublished.
+    # Soxin v2: Soxin's layer on Clan.
     soxin = {
-      url = "github:SoxinOS/soxin/v2";
+      url = "github:SoxinOS/soxin";
       inputs = {
         home-manager.follows = "home-manager";
         nix-darwin.follows = "darwin";
