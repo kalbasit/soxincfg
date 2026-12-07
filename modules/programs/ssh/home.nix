@@ -203,15 +203,15 @@ in
         enable = true;
         enableDefaultConfig = false;
 
-        matchBlocks."*" = {
-          compression = true;
-          serverAliveInterval = 20;
-          controlMaster = "auto";
-          controlPersist = "yes";
-          forwardAgent = false;
-          serverAliveCountMax = 3;
-          userKnownHostsFile = "~/.ssh/known_hosts";
-          controlPath = "~/.ssh/master-%r@%n:%p";
+        settings."*" = {
+          Compression = true;
+          ServerAliveInterval = 20;
+          ControlMaster = "auto";
+          ControlPersist = "yes";
+          ForwardAgent = false;
+          ServerAliveCountMax = 3;
+          UserKnownHostsFile = "~/.ssh/known_hosts";
+          ControlPath = "~/.ssh/master-%r@%n:%p";
         };
 
         extraConfig = ''
