@@ -706,11 +706,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1792626314,
-        "narHash": "sha256-BT3ZA4jsfSqE3hrJDEluTPRSvJjN+e8f7RMQJBeXs1E=",
+        "lastModified": 1796615374,
+        "narHash": "sha256-e34pdZWkwtKpqI1vXBgKNr6vgjz0MtkJ/OR29gesmZk=",
         "owner": "SoxinOS",
         "repo": "soxin",
-        "rev": "a3e387d855adbc2851e683210f3508e5b0a5f8a6",
+        "rev": "a67a75b970f776739981653823aece6e6d57ecb9",
         "type": "github"
       },
       "original": {
