@@ -12,10 +12,17 @@ next to this hook (or $APPROVAL_GATE_CONFIG). A gate fires when any of its rules
          mcp__<server>__<tool>, plugin MCPs mcp__plugin_<plugin>_<server>__<tool>)
   bash   list of regexes searched in a Bash command
   match  list of substrings (`~` expanded) searched in every string of the tool input
+
+Before denying, the hook runs the grant commands listed for the gate's name in
+approval-gate-grants.json next to it ({"<gate name>": ["<command>", ...]}), with the hook
+payload on stdin. A grant that prints `allow` and exits 0 within GRANT_TIMEOUT lets the call
+through; any other outcome (error, timeout, other output) leaves the denial in place.
 """
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 
 CMD = r"(?:^|[\n;&|(]|&&|\|\|)\s*(?:sudo\s+)?"
@@ -42,6 +49,12 @@ try:
         GATES = GATES + json.load(fh)
 except (OSError, ValueError):
     pass
+
+GRANTS = os.environ.get(
+    "APPROVAL_GATE_GRANTS",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "approval-gate-grants.json"),
+)
+GRANT_TIMEOUT = 8
 
 STRIP = re.compile(r"<(system-reminder|local-command-\w+|command-\w+)>.*?</\1>", re.DOTALL)
 
@@ -112,6 +125,26 @@ def last_user_message(path):
     return None
 
 
+def granted(gate, data):
+    try:
+        with open(GRANTS) as fh:
+            commands = json.load(fh).get(gate["name"], [])
+    except (OSError, ValueError, AttributeError):
+        return False
+    payload = json.dumps(data)
+    for command in commands:
+        try:
+            out = subprocess.run(
+                shlex.split(command), input=payload, capture_output=True, text=True,
+                timeout=GRANT_TIMEOUT,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if out.returncode == 0 and out.stdout.strip() == "allow":
+            return True
+    return False
+
+
 def main():
     try:
         data = json.load(sys.stdin)
@@ -126,6 +159,9 @@ def main():
 
     latest = last_user_message(data.get("transcript_path")) or ""
     if re.search(re.escape(gate["phrase"]), latest, re.IGNORECASE):
+        return
+
+    if granted(gate, data):
         return
 
     payload = json.dumps(tool_input, indent=2)
