@@ -49,6 +49,11 @@
     darwin = ./programs/git/darwin.nix;
     home = ./programs/git/home.nix;
   };
+  hammerspoon = {
+    nixos = ./programs/hammerspoon/options.nix;
+    darwin = ./programs/hammerspoon/darwin.nix;
+    home = ./programs/hammerspoon/home.nix;
+  };
   iterm2 = {
     nixos = ./programs/iterm2/nixos.nix;
     darwin = ./programs/iterm2/darwin.nix;
