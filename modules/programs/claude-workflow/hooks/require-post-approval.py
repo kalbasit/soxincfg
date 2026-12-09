@@ -5,10 +5,20 @@ Enforces ~/.claude/rules/approval-before-posting.md at the tool level. A post is
 only when the most recent genuine user message in the transcript is an approval -- which
 the model cannot write on the user's behalf. Anything else is denied, with the payload
 echoed back so the draft can be shown to the user instead.
+
+Before denying, the hook runs the grant commands listed for the gated label (e.g. "gh pr/issue
+comment", or the MCP tool's short name) and for "*" in require-post-approval-grants.json next
+to it (or $REQUIRE_POST_APPROVAL_GRANTS): {"<label>": ["<command>", ...], "*": [...]}. Each gets
+the hook payload on stdin, plus "gate": <label>. A grant that prints `allow` and exits 0 within
+GRANT_TIMEOUT lets the call through; any other outcome (error, timeout, other output) leaves the
+denial in place. Grants let an approval the user gave elsewhere (e.g. a ticked task holding the
+exact text) count, without weakening the typed-approval rule for everything else.
 """
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 
 # MCP tools that actually publish, plus extra shell patterns, are read from a JSON file
@@ -31,6 +41,34 @@ def load_config(path):
 
 _config = load_config(CONFIG)
 GATED_TOOLS = set(_config.get("tools", []))
+
+GRANTS = os.environ.get(
+    "REQUIRE_POST_APPROVAL_GRANTS",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "require-post-approval-grants.json"),
+)
+GRANT_TIMEOUT = 8
+
+
+def granted(what, data):
+    """True when a grant command for this label (or "*") prints `allow` and exits 0."""
+    try:
+        with open(GRANTS) as fh:
+            grants = json.load(fh)
+        commands = list(grants.get(what, [])) + list(grants.get("*", []))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+    payload = json.dumps(dict(data, gate=what))
+    for command in commands:
+        try:
+            out = subprocess.run(
+                shlex.split(command), input=payload, capture_output=True, text=True,
+                timeout=GRANT_TIMEOUT,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if out.returncode == 0 and out.stdout.strip() == "allow":
+            return True
+    return False
 
 # Shell forms that create a comment, review, or gist. The gh patterns are anchored to a
 # command position, so the same text quoted inside an argument, heredoc, or grep pattern
@@ -170,6 +208,9 @@ def main():
         return
 
     latest = last_user_message(data.get("transcript_path"))
+
+    if (latest is None or not approved(latest)) and granted(what, data):
+        return
 
     if latest is None:
         deny(

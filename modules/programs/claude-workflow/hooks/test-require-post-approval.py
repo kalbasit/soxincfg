@@ -118,6 +118,37 @@ got = "DENY" if out else "ALLOW"
 failures += got != "DENY"
 print("  %-4s %-22s got=%-5s want=DENY" % ("ok" if got == "DENY" else "FAIL", "no transcript", got))
 
-total = len(MESSAGES) * (len(CASES) + len(BASH_CASES)) + 1
+# grants: a matching grant lets an unapproved post through; anything else keeps the denial
+print("\n=== grants (last user message is not an approval) ===")
+write_transcript(NOT_APPROVED[0])
+GRANT = os.path.join(TMP, "grant.py")
+with open(GRANT, "w") as fh:
+    fh.write(
+        "import json, sys\n"
+        "d = json.load(sys.stdin)\n"
+        "ok = d.get('gate') == 'gh pr/issue comment' and 'ticked-text' in d['tool_input'].get('command', '')\n"
+        "print('allow' if ok else 'no')\n"
+    )
+GRANTS_FILE = os.path.join(TMP, "grants.json")
+with open(GRANTS_FILE, "w") as fh:
+    json.dump({"gh pr/issue comment": ["%s %s" % (sys.executable, GRANT)],
+               "*": ["/nonexistent/grant", "%s -c \"print('maybe')\"" % sys.executable]}, fh)
+GRANT_CASES = [
+    ("granted comment",      "Bash", {"command": "gh pr comment 1 --body ticked-text"},  "ALLOW"),
+    ("other text",           "Bash", {"command": "gh pr comment 1 --body other-text"},   "DENY"),
+    ("other gate",           "Bash", {"command": "gh pr review 1 --body ticked-text"},   "DENY"),
+    ("configured publish",   PUB + "publish", {"owner": "o"},                            "DENY"),
+]
+for label, tool, tool_input, want in GRANT_CASES:
+    payload = json.dumps({"tool_name": tool, "transcript_path": TRANSCRIPT, "tool_input": tool_input})
+    out = subprocess.run(
+        [sys.executable, HOOK], input=payload, capture_output=True, text=True,
+        env=dict(ENV, REQUIRE_POST_APPROVAL_GRANTS=GRANTS_FILE),
+    ).stdout.strip()
+    got = "DENY" if out else "ALLOW"
+    failures += got != want
+    print("  %-4s %-22s got=%-5s want=%s" % ("ok" if got == want else "FAIL", label, got, want))
+
+total = len(MESSAGES) * (len(CASES) + len(BASH_CASES)) + 1 + len(GRANT_CASES)
 print("\n%d/%d passed" % (total - failures, total))
 sys.exit(1 if failures else 0)
