@@ -17,6 +17,7 @@ let
       {
         Name = storyProfile;
         Guid = "09E07C58-7CFD-40C8-94D7-946C7BADAACF";
+        "Show Rich Tab Content" = true;
       }
     ];
   };
