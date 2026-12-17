@@ -212,15 +212,10 @@ in
     })
 
     (mkIf cfg.postApproval.enable {
-      soxincfg.programs.claude-workflow = {
-        rules.approval-before-posting.source = ./rules/approval-before-posting.md;
-
-        hooks = {
-          approval-gate = ./hooks/approval-gate.py;
-          require-post-approval = ./hooks/require-post-approval.py;
-          test-require-post-approval = ./hooks/test-require-post-approval.py;
-        };
-      };
+      # The hook scripts that read these configs are not shipped here; install them
+      # through `soxincfg.programs.claude-workflow.hooks`.
+      soxincfg.programs.claude-workflow.rules.approval-before-posting.source =
+        ./rules/approval-before-posting.md;
 
       home.file = {
         ".claude/hooks/require-post-approval.json" = {

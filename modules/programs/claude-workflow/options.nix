@@ -61,9 +61,10 @@ in
 
     postApproval = {
       enable = mkEnableOption ''
-        the approval-before-posting rule and two PreToolUse hook scripts (approval-gate.py
-        and require-post-approval.py) that deny a post unless the user's own latest message
-        approves it. The hooks are installed but not wired into settings.json'';
+        the approval-before-posting rule and the configs (approval-gate.json and
+        require-post-approval.json) for PreToolUse hooks that deny a post unless the user's
+        own latest message approves it. The hook scripts themselves are not shipped: install
+        them through `hooks`, and wire them into settings.json yourself'';
 
       tools = mkOption {
         type = types.listOf types.str;
