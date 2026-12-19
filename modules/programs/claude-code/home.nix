@@ -251,6 +251,17 @@ in
       home.packages = [ am.package ];
     })
 
+    # Message cryptography. agent-mesh is stdlib-only Python, and the stdlib has no
+    # Ed25519 or X25519, so signing and body encryption shell out: ssh-keygen -Y for
+    # signatures over the agent's Ed25519 key, and age -- which accepts that same SSH
+    # key as a recipient -- to encrypt the body to it. ssh-keygen arrives with openssh
+    # and is already everywhere; age is not, and its absence is why this is here. The
+    # plugin needs both on PATH inside Claude Code, so this is gated on the mesh being
+    # enabled rather than on the CLI package being installed.
+    (lib.mkIf am.enable {
+      home.packages = [ pkgs.age ];
+    })
+
     # The session-archive sweep. Catches what the session-end hook cannot: a killed
     # process, a lost network, a machine that slept.
     (lib.mkIf (am.enable && am.archive.enable && am.package != null && !isDarwin) {
