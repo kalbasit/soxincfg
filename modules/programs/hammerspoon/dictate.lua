@@ -317,7 +317,49 @@ end
 
 local pumpFinal, maybeFinish, abort
 
+-- The always-on whisper-server (a launchd agent, see home.nix): nothing to
+-- start or stop, only wait until it answers /health. It is not in s.tasks, so
+-- cleanup leaves it running, and its argv has no session name, so the sweep
+-- leaves it alone too.
+local function useSharedServer(s)
+  s.server.url = cfg.serverUrl .. "/inference"
+  s.server.ready = false
+  local started = now()
+  local function poll()
+    if s.dead then
+      return
+    end
+    if now() - started > SERVER_READY_SECONDS then
+      log("whisper-server at %s not ready after %d s", cfg.serverUrl, SERVER_READY_SECONDS)
+      hs.alert.show("Dictation: the whisper-server service is not running (see console)", 4)
+      abort(s)
+      return
+    end
+    local check = spawn(s, cfg.curl, {
+      "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "2",
+      cfg.serverUrl .. "/health",
+    }, function(_, out)
+      if out == "200" then
+        s.server.ready = true
+        log("whisper-server ready in %.2f s", now() - started)
+        render(s)
+        pumpFinal(s)
+      else
+        after(s, 0.25, poll)
+      end
+    end)
+    if not check then
+      after(s, 0.25, poll)
+    end
+  end
+  poll()
+end
+
 local function startServer(s)
+  if cfg.serverUrl then
+    useSharedServer(s)
+    return
+  end
   s.server.attempts = s.server.attempts + 1
   local port = math.random(20000, 60999)
   local path = "/" .. s.name .. "/inference"

@@ -186,6 +186,25 @@ in
         };
       };
 
+      server = {
+        alwaysOn = mkOption {
+          type = types.bool;
+          default = true;
+          description = ''
+            Run whisper-server all the time as a launchd agent, so the model
+            is already loaded when dictation starts (about 1.75 GB of memory
+            with large-v3-turbo). When false, each dictation session starts
+            its own server and the first words wait for the model to load.
+          '';
+        };
+
+        port = mkOption {
+          type = types.port;
+          default = 8178;
+          description = "The always-on server's port, on 127.0.0.1 only.";
+        };
+      };
+
       interimSeconds = seconds 1.5 ''
         While a segment is open, it is re-transcribed this often for the grey
         preview text in the overlay (in both output modes). 0 turns previews off.

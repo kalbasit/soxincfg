@@ -65,6 +65,12 @@ hash at build time, so nothing is downloaded when you dictate.
   you never pause. Silence before you speak is dropped as it comes, so long
   pauses cost nothing. The silence level is -40 dBFS, raised automatically
   above a steady noise floor (a fan).
+- By default (`dictate.server.alwaysOn`) one `whisper-server` runs all the
+  time as a launchd agent on 127.0.0.1:8178 (`dictate.server.port`), with the
+  model already loaded, so the first words come out at once; it holds about
+  1.75 GB of memory and logs to `~/Library/Logs/whisper-server.log`. Any local
+  process can reach it, as with any 127.0.0.1 service.
+  With `alwaysOn = false`, the session starts its own server instead:
 - A `whisper-server` runs for the length of the session, on a random port on
   127.0.0.1, with the model loaded once (Metal on Apple silicon). Each closed
   segment is sent to it as soon as it closes, with the text before it as
