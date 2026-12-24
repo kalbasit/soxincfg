@@ -1,11 +1,19 @@
-{ lib, ... }:
+{ lib, pkgs, ... }:
 
 let
   inherit (lib)
+    literalExpression
     mkEnableOption
     mkOption
     types
     ;
+
+  seconds =
+    default: description:
+    mkOption {
+      type = types.number;
+      inherit default description;
+    };
 in
 {
   options.soxincfg.programs.hammerspoon = {
@@ -60,6 +68,128 @@ in
         };
         description = "Variables set for ssh and scp, on top of Hammerspoon's environment.";
       };
+    };
+
+    dictate = {
+      enable = mkEnableOption ''
+        live dictation: a hotkey starts recording, the words show up in a small
+        overlay as you speak, and the text is copied to the clipboard (or
+        pasted into the focused app, see `output`) when you press it again.
+        Speech is transcribed on this Mac by whisper.cpp;
+        no audio leaves the machine
+      '';
+
+      mods = mkOption {
+        type = types.listOf types.str;
+        default = [
+          "cmd"
+          "alt"
+          "ctrl"
+        ];
+        description = "The hotkey's modifiers.";
+      };
+
+      key = mkOption {
+        type = types.str;
+        default = "v";
+        description = "The hotkey's key.";
+      };
+
+      output = mkOption {
+        type = types.enum [
+          "clipboard"
+          "paste"
+        ];
+        default = "clipboard";
+        description = ''
+          What happens to the text when dictation stops. `clipboard` copies
+          the whole transcript to the clipboard once, at stop, and shows
+          "Transcript copied, N words"; nothing is typed or pasted, so the
+          keyboard and focus stay yours while you talk. The previous
+          clipboard is not restored (a clipboard history keeps it). `paste`
+          pastes the text into the app that had focus when you started, then
+          restores the previous clipboard.
+        '';
+      };
+
+      ffmpegPackage = mkOption {
+        type = types.package;
+        default = pkgs.ffmpeg-headless;
+        defaultText = literalExpression "pkgs.ffmpeg-headless";
+        example = literalExpression "pkgs.ffmpeg";
+        description = ''
+          The ffmpeg that records the microphone, through avfoundation. If the
+          default build lacks avfoundation input, use `pkgs.ffmpeg`.
+        '';
+      };
+
+      model = mkOption {
+        type = types.path;
+        default = pkgs.fetchurl {
+          name = "ggml-large-v3-turbo.bin";
+          url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin";
+          hash = "sha256-H8cPd0046xaZk6w5Huo1fvR8iHV+9y7llDh5t+jivGk=";
+        };
+        defaultText = literalExpression "ggml-large-v3-turbo.bin, fetched by hash from huggingface.co/ggerganov/whisper.cpp";
+        example = literalExpression ''
+          pkgs.fetchurl {
+            url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin";
+            hash = "sha256-...";
+          }
+        '';
+        description = "The whisper.cpp ggml model file.";
+      };
+
+      language = mkOption {
+        type = types.str;
+        default = "auto";
+        example = "en";
+        description = "The spoken language, as a whisper language code, or `auto` to detect it.";
+      };
+
+      microphones = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [
+          "MacBook Pro Microphone"
+        ];
+        description = ''
+          Input devices to record from, by name, in order of preference: the
+          first one that is connected is used. When none is (or the list is
+          empty), the system default input is used.
+        '';
+      };
+
+      sounds = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Play a short sound when dictation starts and stops.";
+      };
+
+      trackpadTap.enable = mkEnableOption ''
+        toggling dictation with a four-finger tap on the trackpad (all four
+        fingers down and up within about 250 ms, without moving). A
+        three-finger tap is not offered: macOS uses it for Look Up
+      '';
+
+      segment = {
+        minSeconds = seconds 2.5 "A pause only closes a segment once it is this long.";
+        maxSeconds = seconds 22 "A segment is cut anyway at this length, at its quietest moment.";
+        pauseSeconds = seconds 0.45 "This much silence is a pause that closes a segment.";
+        thresholdDb = mkOption {
+          type = types.number;
+          default = -40;
+          description = ''
+            Audio quieter than this (dBFS) is silence. A steady noise floor
+            above it (a fan) raises it automatically.
+          '';
+        };
+      };
+
+      interimSeconds = seconds 1.5 ''
+        While a segment is open, it is re-transcribed this often for the grey
+        preview text in the overlay (in both output modes). 0 turns previews off.
+      '';
     };
   };
 }
