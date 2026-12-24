@@ -121,6 +121,23 @@ end
 -- ---------------------------------------------------------------------------
 -- Tasks and timers tracked per session, so cleanup can stop all of them.
 
+-- hs.task has no kill9 (Hammerspoon 1.1.1 offers terminate, interrupt, pause
+-- and resume), so a SIGKILL goes by pid. The pid is still ours: a child that
+-- has exited stays a zombie until hs.task reaps it, and isRunning() is
+-- checked first. Calling task:kill9() raised an error that guard() swallowed,
+-- which left one whisper-server (about 1.75 GB) behind after every session.
+local function killTask(task)
+  if not task:isRunning() then
+    return
+  end
+  local pid = task:pid()
+  if pid and pid > 1 and pid == math.floor(pid) then
+    hs.execute(string.format("/bin/kill -KILL %d", pid))
+  else
+    task:terminate()
+  end
+end
+
 local function spawn(s, bin, args, onExit, onStream)
   local task
   local function exited(code, out, err)
@@ -343,7 +360,7 @@ local function startServer(s)
     end
     if now() - started > SERVER_READY_SECONDS then
       log("whisper-server not ready after %d s", SERVER_READY_SECONDS)
-      task:kill9()
+      killTask(task)
       return
     end
     local check = spawn(s, cfg.curl, {
@@ -492,9 +509,7 @@ local function cleanup(s)
   guard("cleanup tasks", function()
     for task in pairs(s.tasks) do
       guard("kill task", function()
-        if task:isRunning() then
-          task:kill9()
-        end
+        killTask(task)
       end)
     end
   end)
@@ -676,7 +691,7 @@ local function stop(s, reason)
         after(s, KILL_AFTER_SECONDS, function()
           if s.ffmpeg and s.ffmpeg:isRunning() then
             log("ffmpeg ignored SIGINT, killing it")
-            s.ffmpeg:kill9()
+            killTask(s.ffmpeg)
           end
         end)
       end
