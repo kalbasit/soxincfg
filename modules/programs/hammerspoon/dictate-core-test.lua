@@ -260,6 +260,106 @@ do
   check(tap:feed(2.1, touches(4, false)), "tap: detector resets between taps")
 end
 
+-- Late insert ---------------------------------------------------------------
+do
+  eq(core.utf16Len("abc"), 3, "utf16Len: ascii")
+  eq(core.utf16Len("é"), 1, "utf16Len: two-byte UTF-8 is one unit")
+  eq(core.utf16Len("a😀b"), 4, "utf16Len: an emoji is a surrogate pair")
+  eq(core.utf16Len(""), 0, "utf16Len: empty")
+  eq(core.utf16Len("\xff"), nil, "utf16Len: invalid UTF-8")
+
+  eq(core.utf16Sub("hello world", 6, 5), "world", "utf16Sub: ascii")
+  eq(core.utf16Sub("a😀b", 1, 2), "😀", "utf16Sub: a whole surrogate pair")
+  eq(core.utf16Sub("a😀b", 2, 1), nil, "utf16Sub: half a surrogate pair")
+  eq(core.utf16Sub("abc", 3, 0), "", "utf16Sub: empty at the end")
+  eq(core.utf16Sub("abc", 2, 2), nil, "utf16Sub: past the end")
+  eq(core.utf16Sub("abc", -1, 1), nil, "utf16Sub: negative")
+  eq(core.utf16Sub("x é y", 2, 3), "é y", "utf16Sub: after a two-byte char")
+
+  -- Finals never change and later ones are appended, so the pending text is
+  -- a prefix of the full one.
+  local segs = { { final = "Hello there." }, { interim = "how are" } }
+  local pending = core.joinFinals(segs)
+  eq(pending, "Hello there.", "pending: finals only, never the preview")
+  segs[2].final = "How are you?"
+  segs[3] = { final = "" } -- a dropped hallucination
+  segs[4] = { final = "Fine." }
+  local full = core.joinFinals(segs)
+  eq(core.remainder(full, pending), " How are you? Fine.", "remainder: what follows the pasted text")
+  eq(core.remainder(full, ""), full, "remainder: nothing pasted yet means all of it")
+  eq(core.remainder("Hello there.", "Hello there."), "", "remainder: nothing missing")
+  eq(core.remainder("Other text", "Hello"), nil, "remainder: not a prefix")
+
+  local r = core.pastedRange({ loc = 20, len = 0 }, "Hello there.")
+  check(r and r.loc == 8 and r.len == 12, "pastedRange: caret right behind the paste")
+  r = core.pastedRange({ loc = 5, len = 0 }, "a😀")
+  check(r and r.loc == 2 and r.len == 3, "pastedRange: counts UTF-16 units")
+  r = core.pastedRange({ loc = 4, len = 0 }, "")
+  check(r and r.loc == 4 and r.len == 0, "pastedRange: an empty paste is the caret")
+  eq(core.pastedRange({ loc = 3, len = 0 }, "Hello"), nil, "pastedRange: caret before the paste")
+  eq(core.pastedRange({ loc = 20, len = 2 }, "Hello"), nil, "pastedRange: a selection after the paste")
+  eq(core.pastedRange(nil, "Hello"), nil, "pastedRange: no caret")
+
+  local base = { enabled = true, pastes = 1, target = { ok = true }, full = full, pasted = pending }
+  local function with(over)
+    local o = {}
+    for k, v in pairs(base) do
+      o[k] = v
+    end
+    for k, v in pairs(over) do
+      o[k] = v
+    end
+    return o
+  end
+  local action, msg = core.lateAction(base)
+  eq(action, "insert", "lateAction: pasted once, target ok")
+  eq(msg, nil, "lateAction: insert has no message yet")
+  action, msg = core.lateAction(with({ pastes = 0 }))
+  eq(action, "copy", "lateAction: not pasted yet")
+  eq(msg, "Transcript copied, 6 words", "lateAction: not pasted yet, message")
+  action, msg = core.lateAction(with({ enabled = false }))
+  eq(action, "copy", "lateAction: turned off")
+  eq(msg, "Transcript copied, 6 words", "lateAction: turned off, message")
+  action, msg = core.lateAction(with({ pastes = 2 }))
+  eq(action, "copy", "lateAction: pasted twice")
+  check(msg:find(core.COULD_NOT_PLACE, 1, true) == 1, "lateAction: pasted twice, message")
+  action, msg = core.lateAction(with({ target = { ok = false, why = "window gone" } }))
+  eq(action, "copy", "lateAction: target not proven")
+  eq(msg, core.COULD_NOT_PLACE, "lateAction: target not proven, message")
+  action = core.lateAction(with({ target = false }))
+  eq(action, "copy", "lateAction: paste seen, target never read")
+  action = core.lateAction(with({ pasted = "something else" }))
+  eq(action, "copy", "lateAction: pasted text is not a prefix")
+  action = core.lateAction(with({ full = pending }))
+  eq(action, "done", "lateAction: nothing was missing")
+  action, msg = core.lateAction(with({ lost = true }))
+  eq(action, "copy", "lateAction: lost audio never inserts")
+  eq(msg, nil, "lateAction: lost audio has its own message")
+
+  eq(core.insertPlan({ rangeText = "Hi", pasted = "Hi", settable = true }), "ax", "insertPlan: accessibility")
+  eq(core.insertPlan({ rangeText = "Hi", pasted = "Hi", settable = false }), "keys", "insertPlan: keystrokes")
+  eq(core.insertPlan({ rangeText = "Hi", pasted = "Hi", settable = true, secure = true }), nil, "insertPlan: secure")
+  eq(core.insertPlan({ rangeText = nil, pasted = "Hi", settable = true }), nil, "insertPlan: unreadable")
+  eq(core.insertPlan({ rangeText = "Ho", pasted = "Hi", settable = true }), nil, "insertPlan: edited since")
+  eq(core.insertPlan({ rangeText = "", pasted = "", settable = false }), "keys", "insertPlan: empty paste")
+
+  local range = { loc = 8, len = 12 }
+  eq(core.keysPlan({ rangeSettable = true, range = range }), "select", "keysPlan: select back")
+  eq(core.keysPlan({ caret = { loc = 20, len = 0 }, range = range }), "append", "keysPlan: caret in place")
+  eq(core.keysPlan({ caret = { loc = 21, len = 0 }, range = range }), nil, "keysPlan: caret moved")
+  eq(core.keysPlan({ caret = nil, range = range }), nil, "keysPlan: caret unreadable")
+
+  eq(core.placedMessage("a b", 0.42), "Transcript complete, 2 words, put in place (0.4 s)", "placedMessage")
+  eq(core.placedMessage("a", 0.001), "Transcript complete, 1 word, put in place", "placedMessage: no switch")
+  eq(core.lostMessage("one two", 2, "whisper-server stopped answering", "/kept"),
+    "Dictation: whisper-server stopped answering. 2 words copied. 2 parts not transcribed; the audio is in /kept",
+    "lostMessage")
+  eq(core.lostMessage("", 1, nil, nil),
+    "Dictation: whisper failed. 1 part could not be transcribed or saved", "lostMessage: nothing saved")
+  eq(core.pendingMessage("Hello there."), "Copied 2 words, the rest will follow", "pendingMessage")
+  check(core.pendingMessage(""):find("^Still transcribing") ~= nil, "pendingMessage: nothing yet")
+end
+
 if failures > 0 then
   print(failures .. " failure(s)")
   os.exit(1)

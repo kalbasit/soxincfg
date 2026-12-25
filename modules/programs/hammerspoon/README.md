@@ -12,10 +12,10 @@ nix-darwin) and writes `~/.hammerspoon/init.lua` from home-manager, with
 
 Press **Cmd+Opt+Ctrl+V**, talk, press it again to stop. While you talk, the words show
 up in a small overlay at the bottom of the screen: white text is final, grey
-text is a preview of the phrase you are still saying. When you stop, the whole
-text is copied to the clipboard once, at stop, and a notification says
-"Transcript copied, N words". Nothing is typed or pasted while you talk, so you
-can keep working in any app. The previous clipboard is not restored (a
+text is a preview of the phrase you are still saying. When you stop, the stop
+sound plays and the text is copied to the clipboard at once, and a
+notification says "Transcript copied, N words". Nothing is typed or pasted
+while you talk, so you can keep working in any app. The previous clipboard is not restored (a
 clipboard history such as Alfred's keeps it). With `dictate.output = "paste"`
 the text is pasted into the app that had focus when you started instead, and
 your clipboard is restored. If nothing was heard, the clipboard is left alone
@@ -39,8 +39,54 @@ soxincfg.programs.hammerspoon = {
 
 The first time, macOS asks to give Hammerspoon access to the microphone
 (System Settings > Privacy & Security > Microphone). Until you allow it, you
-get "Nothing heard". The trackpad tap needs Hammerspoon's Accessibility access,
+get "Nothing heard". The trackpad tap and the late insert need Hammerspoon's Accessibility access,
 which it already has if it can send keystrokes.
+
+### Stopping while it is still transcribing
+
+No word is ever dropped. If the last words are still being transcribed when
+you stop, the text that is ready goes on the clipboard at once ("Copied N
+words, the rest will follow"; the clipboard entry carries the extra type
+`org.hammerspoon.dictate.pending`), and transcription carries on in the
+background until every segment is back. There is no deadline. You can start a
+new dictation meanwhile.
+
+Paste it (Cmd+V) and move on. The key goes through untouched; dictation only
+notes where the paste landed: the app, the window (and its AeroSpace id), the
+focused text element and the pasted range, read back to check it is exactly
+the copied text. When the rest is in ("Transcript complete, N words, put in
+place"):
+
+- If you have not pasted yet, the full text replaces the clipboard.
+- If you pasted once, the missing words are put in right there, even if that
+  window is on another workspace now. First through accessibility, without
+  moving focus: the pasted range is selected and replaced by the full text.
+  Where an app does not allow that (terminals, many Electron apps, browsers),
+  the window is focused (`aerospace focus --window-id`), the pasted text is
+  selected again, or the caret is checked to still be right behind it, the
+  rest is pasted, and the previous window gets focus back. The notification
+  shows how long that switch took.
+- Nothing is typed unless the spot is proven to be the same one: the same
+  app, the window still there, the same text element (and, on the keystroke
+  path, focused), the pasted text unchanged. Never into a password field or
+  while secure input is on. Pasted twice, edited since, or anything else that
+  cannot be proven: "Full transcript copied; it could not be put in place",
+  with the full text on the clipboard.
+- The clipboard ends with the full text, unless you copied something else
+  after pasting and the text went in through accessibility: then your newer
+  clipboard is left alone.
+
+`dictate.lateInsert.enable = false` turns the watching and inserting off: the
+full text then just replaces the clipboard when it is in.
+
+Only a real failure ends it early: whisper-server gone (no answer to
+`/health` for 30 s after a failed request) or one segment failing three times.
+Then the notification says so, the text that is in is copied, and the audio
+that was not transcribed is kept in
+`~/Library/Application Support/dictate/hs-dictate-*/` (`segment-NNN.wav`,
+next to `transcript.txt`), so it can be redone, for example:
+`curl -F file=@segment-003.wav http://127.0.0.1:8178/inference`. Delete the
+folder when done; nothing removes it for you.
 
 ### Privacy
 
@@ -50,7 +96,8 @@ Nothing is uploaded. The audio is never stored as a whole: it is held in
 memory a phrase at a time, and each phrase's small WAV file is deleted as soon
 as its text is in. The temporary directory (mode 0700, under the per-user
 macOS temp dir) is removed at the end of each session. After a crash, it is
-cleaned up the next time Hammerspoon loads.
+cleaned up the next time Hammerspoon loads. The one exception is audio
+whisper could not transcribe, which is kept on purpose (see above).
 
 The model (whisper `large-v3-turbo` by default, about 1.6 GB) is fetched by
 hash at build time, so nothing is downloaded when you dictate.
@@ -65,6 +112,12 @@ hash at build time, so nothing is downloaded when you dictate.
   you never pause. Silence before you speak is dropped as it comes, so long
   pauses cost nothing. The silence level is -40 dBFS, raised automatically
   above a steady noise floor (a fan).
+- By default (`dictate.server.alwaysOn`) one `whisper-server` runs all the
+  time as a launchd agent on 127.0.0.1:8178 (`dictate.server.port`), with the
+  model already loaded, so the first words come out at once; it holds about
+  1.75 GB of memory and logs to `~/Library/Logs/whisper-server.log`. Any local
+  process can reach it, as with any 127.0.0.1 service.
+  With `alwaysOn = false`, the session starts its own server instead:
 - A `whisper-server` runs for the length of the session, on a random port on
   127.0.0.1, with the model loaded once (Metal on Apple silicon). Each closed
   segment is sent to it as soon as it closes, with the text before it as
@@ -74,14 +127,10 @@ hash at build time, so nothing is downloaded when you dictate.
   request at a time, so a final that becomes due while a preview is already
   running waits for it (roughly a second or two). Previews do not delay finals
   otherwise.
-- On stop, ffmpeg is interrupted and the last segment gets 4 seconds to come
-  back from whisper. When it is back, or at the deadline, whichever comes
-  first, everything is copied (or pasted): there is no second press. If the
-  deadline cut a segment off, its latest preview text is used instead (a
-  preview covers at most the last 10 s of that segment, so the start of a long
-  one can be missing), and the notification adds "(last few words may be
-  missing)" only if nothing at all came back for it. The overlay says "Copying…" meanwhile. A hotkey press or
-  tap during that time copies at once.
+- On stop, the stop sound plays, the overlay goes, ffmpeg is interrupted,
+  and what is final so far is copied. The rest is waited for in the
+  background (see above). In `paste` mode the text is pasted once all of it is
+  in.
 
 ### Safety stops
 
@@ -93,7 +142,8 @@ hash at build time, so nothing is downloaded when you dictate.
 ### If Hammerspoon dies
 
 Quit and reload copy the finished segments to the clipboard (in `clipboard`
-mode), plus the preview text of the segment still being spoken, then clean up: the ffmpeg and whisper-server stop and the temp dir
+mode), plus the preview text of the segment still being spoken, keep the
+audio of segments still waiting for whisper (see above), then clean up: the ffmpeg and whisper-server stop and the temp dir
 goes. A killed or crashed Hammerspoon cannot copy anything: that text is lost.
 If it is not relaunched, its ffmpeg
 keeps recording (the microphone stays open) into the temp dir, at about 110 MB
@@ -121,6 +171,8 @@ any error caught inside dictation.
 | `dictate.trackpadTap.enable` | `false` | four fingers down and up within ~250 ms |
 | `dictate.segment.*` | see above | `minSeconds`, `maxSeconds`, `pauseSeconds`, `thresholdDb` |
 | `dictate.interimSeconds` | `1.5` | how often the overlay preview refreshes (both modes); `0` turns it off |
+| `dictate.lateInsert.enable` | `true` | put the missing words in where the partial text was pasted |
+| `dictate.lateInsert.aerospace` | `/run/current-system/sw/bin/aerospace` | the AeroSpace CLI for focusing windows on other workspaces; `null` uses macOS focus |
 | `dictate.ffmpegPackage` | `pkgs.ffmpeg-headless` | the ffmpeg used for recording; `pkgs.ffmpeg` if avfoundation is missing |
 
 ### `extraConfig` and `hs.shutdownCallback`
@@ -150,3 +202,8 @@ and is unit-tested:
 cd modules/programs/hammerspoon
 nix shell nixpkgs#lua5_4 -c lua dictate-core-test.lua
 ```
+
+That covers the late-insert decisions too (UTF-16 ranges, the pasted range,
+what is left to add, insert or copy, accessibility or keystrokes). The
+Hammerspoon side (eventtap, accessibility, AeroSpace) was only run against a
+fake `hs` with simulated apps, not on a Mac.

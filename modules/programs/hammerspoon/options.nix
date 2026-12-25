@@ -166,6 +166,36 @@ in
         description = "Play a short sound when dictation starts and stops.";
       };
 
+      lateInsert = {
+        enable = mkOption {
+          type = types.bool;
+          default = true;
+          description = ''
+            With `output = "clipboard"`: when you stop while the last words are
+            still being transcribed, the text so far is copied at once, so you
+            can paste and move on. A paste of it (Cmd+V) is noticed, and once
+            the rest is in, it is put in right where you pasted, even in a
+            window that is no longer in view: through accessibility without
+            moving focus, or else by briefly focusing that window. Nothing is
+            typed unless that spot is proven to be the same window and text
+            field, and never into a password field or while secure input is
+            on; otherwise the full text is put on the clipboard. Turn it off
+            to only replace the clipboard with the full text.
+          '';
+        };
+
+        aerospace = mkOption {
+          type = types.nullOr types.str;
+          default = "/run/current-system/sw/bin/aerospace";
+          example = "/opt/homebrew/bin/aerospace";
+          description = ''
+            The AeroSpace CLI, used to focus a window on another workspace for
+            a late insert (and to focus back). If it is null or not there,
+            windows are focused through macOS instead.
+          '';
+        };
+      };
+
       trackpadTap.enable = mkEnableOption ''
         toggling dictation with a four-finger tap on the trackpad (all four
         fingers down and up within about 250 ms, without moving). A
@@ -183,6 +213,25 @@ in
             Audio quieter than this (dBFS) is silence. A steady noise floor
             above it (a fan) raises it automatically.
           '';
+        };
+      };
+
+      server = {
+        alwaysOn = mkOption {
+          type = types.bool;
+          default = true;
+          description = ''
+            Run whisper-server all the time as a launchd agent, so the model
+            is already loaded when dictation starts (about 1.75 GB of memory
+            with large-v3-turbo). When false, each dictation session starts
+            its own server and the first words wait for the model to load.
+          '';
+        };
+
+        port = mkOption {
+          type = types.port;
+          default = 8178;
+          description = "The always-on server's port, on 127.0.0.1 only.";
         };
       };
 
