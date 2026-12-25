@@ -13,12 +13,21 @@
 --     WAV, sent to it with curl, and deleted when its text is in (final text,
 --     white). While a segment is still open, it is re-sent about every 1.5 s
 --     for a preview (interim text, grey), skipped while a request is busy.
---   * At stop, the last segment gets FINISH_DEADLINE_SECONDS (4 s) to come
---     back from whisper; then, or as soon as it is back, the whole text is
---     copied to the clipboard once (or pasted, in "paste" mode). If the
---     deadline cut a segment off, its latest preview text is used instead.
---     There is never a second press to wait for. In "clipboard" mode nothing
---     is typed or pasted and focus is never touched while you talk.
+--   * At stop the stop sound plays at once, the overlay goes, and the final
+--     text so far is copied, marked pending. The rest is transcribed in the
+--     background with no deadline: every segment is waited for. Only a real
+--     failure (whisper-server gone, a segment failing three times) ends it
+--     early; then the alert says so and the unfinished audio is kept in
+--     ~/Library/Application Support/dictate/ so it can be redone.
+--   * Late insert (lateInsert = true): while the rest is pending, a Cmd+V of
+--     the pending text is noticed (the key goes through untouched) and the
+--     spot is remembered: app, window, focused element and the pasted range.
+--     When the full text is in, the missing words are put in right there,
+--     through accessibility without moving focus, or else by focusing that
+--     window (AeroSpace), pasting, and focusing back. If that spot cannot be
+--     proven to be the same one, or it is a password field, nothing is typed:
+--     the full text goes on the clipboard instead. Not pasted yet: the full
+--     text simply replaces the clipboard.
 --
 -- Audio never leaves the machine: the server only listens on 127.0.0.1.
 -- Everything runs through hs.task/hs.timer so the main thread never blocks.
@@ -37,7 +46,12 @@ local POLL_SECONDS = 0.1
 local STALL_SECONDS = 10 -- no audio for this long: the mic is gone
 local FIRST_AUDIO_SECONDS = 30 -- the first chunk may wait on the permission prompt
 local KILL_AFTER_SECONDS = 1.5 -- ffmpeg that ignores SIGINT this long is killed
-local FINISH_DEADLINE_SECONDS = 4 -- from stop: then copy what we have, whatever is still running
+local FINAL_ATTEMPTS = 3 -- a segment whose request fails this often is given up (audio kept)
+local SERVER_BACK_SECONDS = 30 -- after a failed request: how long whisper-server may take to answer again
+local PASTE_SETTLE_SECONDS = 0.25 -- after Cmd+V: when to read where the paste landed
+local FOCUS_WAIT_SECONDS = 1.5 -- late insert: how long the target window may take to get focus
+local PASTE_LAND_SECONDS = 0.3 -- late insert: time for the app to take our Cmd+V before focus moves back
+local PENDING_TYPE = "org.hammerspoon.dictate.pending" -- marks the pending text on the clipboard
 local SERVER_READY_SECONDS = 120
 local REQUEST_MAX_SECONDS = 120
 local PROMPT_CHARS = 200
@@ -51,7 +65,10 @@ local DIR_PREFIX = "hs-dictate-" -- temp dirs, and in every child's argv (see sw
 local SWEEP_PATTERN = "^[^ ]*(ffmpeg|whisper-server|curl)[^ ]* .*hs-dictate-[0-9]+-[0-9a-f]{16}"
 
 local cfg
-local session -- the running session, or nil
+local session -- the session recording (or starting), or nil
+local finishing = {} -- sessions stopped and still transcribing, as a set
+local pasteTap -- watches for Cmd+V while some transcript is pending
+local selfPasting = false -- our own Cmd+V is not the user's paste
 local ready = false -- the start-up sweep has finished
 local tapWatcher, sweepTask
 local pasteTimer, pasteRestoreTimer -- referenced so they are not collected
@@ -254,7 +271,7 @@ local function renderNow(s)
       status = status .. "  ·  loading model…"
     end
   else
-    status = "Copying…"
+    status = "Finishing…"
   end
   s.overlay[3].text = status
   s.overlay[2].fillColor = s.state == "recording" and { red = 1, green = 0.2, blue = 0.2, alpha = 1 }
@@ -323,6 +340,7 @@ local pumpFinal, maybeFinish, abort
 -- leaves it alone too.
 local function useSharedServer(s)
   s.server.url = cfg.serverUrl .. "/inference"
+  s.server.health = cfg.serverUrl .. "/health"
   s.server.ready = false
   local started = now()
   local function poll()
@@ -331,8 +349,7 @@ local function useSharedServer(s)
     end
     if now() - started > SERVER_READY_SECONDS then
       log("whisper-server at %s not ready after %d s", cfg.serverUrl, SERVER_READY_SECONDS)
-      hs.alert.show("Dictation: the whisper-server service is not running (see console)", 4)
-      abort(s)
+      abort(s, "the whisper-server service is not running")
       return
     end
     local check = spawn(s, cfg.curl, {
@@ -364,6 +381,7 @@ local function startServer(s)
   local port = math.random(20000, 60999)
   local path = "/" .. s.name .. "/inference"
   s.server.url = string.format("http://127.0.0.1:%d%s", port, path)
+  s.server.health = string.format("http://127.0.0.1:%d/health", port)
   s.server.ready = false
   local started = now()
   local task
@@ -385,13 +403,11 @@ local function startServer(s)
     if s.server.attempts < 4 then
       startServer(s)
     else
-      hs.alert.show("Dictation: whisper-server keeps failing (see console)", 4)
-      abort(s)
+      abort(s, "whisper-server keeps failing")
     end
   end, function() end)
   if not task then
-    hs.alert.show("Dictation: could not start whisper-server", 4)
-    abort(s)
+    abort(s, "could not start whisper-server")
     return
   end
   s.server.task = task
@@ -428,25 +444,117 @@ local function startServer(s)
   after(s, 0.25, poll)
 end
 
--- Closed segments are transcribed one at a time, in order, so each can be
--- given the text before it as a prompt.
-pumpFinal = function(s)
-  if s.finalBusy or #s.queue == 0 or not s.server.ready then
+-- Where audio that could not be transcribed is kept, so it can be redone:
+-- outside the temp dir, which cleanup and the start-up sweep remove.
+local function keepDir(s)
+  if not s.keptDir then
+    local dir = string.format("%s/Library/Application Support/dictate/%s", os.getenv("HOME") or "", s.name)
+    local _, ok = hs.execute(string.format("/bin/mkdir -p -m 700 '%s'", dir:gsub("'", "'\\''")))
+    if not ok then
+      log("could not create %s", dir)
+      return nil
+    end
+    s.keptDir = dir
+  end
+  return s.keptDir
+end
+
+-- Moves a segment's WAV into the keep dir. Counts it as lost text either way.
+local function keepAudio(s, job)
+  s.lost = s.lost + 1
+  local dir = keepDir(s)
+  if not dir then
     return
   end
-  local job = table.remove(s.queue, 1)
+  local dest = string.format("%s/segment-%03d.wav", dir, job.k)
+  if not os.rename(job.wav, dest) then
+    local f = io.open(job.wav, "rb")
+    if f then
+      writeFile(dest, f:read("a"))
+      f:close()
+    end
+  end
+  log("kept the audio of segment %d in %s", job.k, dest)
+end
+
+-- After a failed request: waits until whisper-server answers /health again
+-- (launchd restarts the shared one), for up to SERVER_BACK_SECONDS.
+local function waitForServer(s, done)
+  s.waiting = true
+  local started = now()
+  local function poll()
+    if now() - started > SERVER_BACK_SECONDS then
+      s.waiting = false
+      done(false)
+      return
+    end
+    if not s.server.ready or not s.server.health then
+      after(s, 0.5, poll)
+      return
+    end
+    local check = spawn(s, cfg.curl, {
+      "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "2", s.server.health,
+    }, function(_, out)
+      if out == "200" then
+        s.waiting = false
+        done(true)
+      else
+        after(s, 0.5, poll)
+      end
+    end)
+    if not check then
+      after(s, 0.5, poll)
+    end
+  end
+  poll()
+end
+
+-- Closed segments are transcribed one at a time, in order, so each can be
+-- given the text before it as a prompt. There is no deadline: a segment stays
+-- first in the queue until its text is in. A failed request is retried once
+-- whisper-server answers again, up to FINAL_ATTEMPTS times; after that, or
+-- once the server is gone for good, the audio is kept instead.
+pumpFinal = function(s)
+  if s.finalBusy or s.waiting or #s.queue == 0 then
+    return
+  end
+  if s.serverGone then
+    while #s.queue > 0 do
+      keepAudio(s, table.remove(s.queue, 1))
+    end
+    maybeFinish(s)
+    return
+  end
+  if not s.server.ready then
+    return
+  end
+  local job = s.queue[1]
   s.finalBusy = true
   s.current = job
   transcribe(s, job.wav, core.prompt(s.segs, PROMPT_CHARS), job.speech, function(text, failed)
     s.finalBusy = false
     s.current = nil
-    os.remove(job.wav)
-    local seg = s.segs[job.k]
     if failed then
-      s.failed = s.failed + 1
-      seg.final = seg.interim or ""
+      job.attempts = (job.attempts or 0) + 1
+      if not s.serverGone and job.attempts < FINAL_ATTEMPTS then
+        log("segment %d failed (attempt %d); waiting for whisper-server", job.k, job.attempts)
+        waitForServer(s, function(back)
+          if not back then
+            log("whisper-server did not answer for %d s", SERVER_BACK_SECONDS)
+            abort(s, "whisper-server stopped answering") -- stops recording too
+            return
+          end
+          pumpFinal(s)
+          maybeFinish(s)
+        end)
+        return
+      end
+      table.remove(s.queue, 1)
+      keepAudio(s, job)
     else
-      seg.final = text or ""
+      table.remove(s.queue, 1)
+      os.remove(job.wav)
+      s.segs[job.k].final = text or ""
     end
     render(s)
     pumpFinal(s)
@@ -500,8 +608,8 @@ local function closeSegment(s, cut)
   end
   local wav = string.format("%s/seg-%d.wav", s.dir, k)
   if not writeFile(wav, core.wav(cut.pcm)) then
-    log("could not write %s", wav)
-    s.failed = s.failed + 1
+    log("could not write %s: its audio is lost", wav)
+    s.lost = s.lost + 1
     s.segs[k].final = s.segs[k].interim or ""
   else
     table.insert(s.queue, { k = k, wav = wav, speech = cut.speechFrames })
@@ -540,9 +648,11 @@ end
 -- ---------------------------------------------------------------------------
 -- Session
 
+local stopPasteWatch
+
 -- Ends the session for good. Every step is guarded, so the overlay is gone
--- and `session` is nil afterwards even if killing a task or stopping a timer
--- throws.
+-- and the session is forgotten afterwards even if killing a task or stopping
+-- a timer throws.
 local function cleanup(s)
   if s.dead then
     return
@@ -575,6 +685,11 @@ local function cleanup(s)
   if session == s then
     session = nil
   end
+  finishing[s] = nil
+  if selfPasting == s then
+    selfPasting = false
+  end
+  guard("paste watch", stopPasteWatch)
 end
 
 local function pasteText(text)
@@ -649,8 +764,8 @@ local function pendingSegments(s)
   return pending
 end
 
--- What to deliver now: every final text, and the preview text of any segment
--- that is still out. Never raises.
+-- Every final text, plus the preview text of any segment still out. Only for
+-- a Hammerspoon reload, which cannot wait. Never raises.
 local function currentText(s)
   local ok, text, missing = pcall(function()
     return core.finishText(s.segs, pendingSegments(s))
@@ -663,69 +778,584 @@ local function currentText(s)
   return ok2 and finals or "", false
 end
 
--- Delivers the text, once, and ends the session. It is reached when the last
--- segment is back, at the deadline, or on a hotkey or tap while finishing.
--- Whatever fails inside, the text is still delivered (as far as it can be) and
--- the session is cleaned up.
+-- ---------------------------------------------------------------------------
+-- Late insert: watch for the paste of the pending text, remember where it
+-- landed, and put the rest in there once it is transcribed.
+
+local function clock()
+  return hs.timer.absoluteTime() / 1e9
+end
+
+local function ax(el, name)
+  local ok, v = pcall(el.attributeValue, el, name)
+  if ok then
+    return v
+  end
+  return nil
+end
+
+local function axSettable(el, name)
+  local ok, v = pcall(el.isAttributeSettable, el, name)
+  return ok and v == true
+end
+
+local function axSet(el, name, value)
+  local ok, r = pcall(el.setAttributeValue, el, name, value)
+  return ok and r ~= nil
+end
+
+local function axPid(el)
+  local ok, pid = pcall(el.pid, el)
+  return ok and pid or nil
+end
+
+local function axValid(el)
+  local ok, valid = pcall(el.isValid, el)
+  return ok and valid == true
+end
+
+-- Two accessibility elements are the same element (CFEqual).
+local function sameElement(a, b)
+  local ok, same = pcall(function()
+    return a == b
+  end)
+  return ok and same == true
+end
+
+local function focusedElement()
+  local ok, sys = pcall(hs.axuielement.systemWideElement)
+  if not ok or not sys then
+    return nil
+  end
+  return ax(sys, "AXFocusedUIElement")
+end
+
+-- The id of the window an element is in, or nil.
+local function elementWindowId(el)
+  local win = ax(el, "AXWindow")
+  if not win then
+    return nil
+  end
+  local ok, hsWin = pcall(win.asHSWindow, win)
+  if not ok or not hsWin then
+    return nil
+  end
+  return hsWin:id()
+end
+
+-- The text in `range` of `el`, or nil when the app does not say.
+local function readRange(el, range)
+  if not range then
+    return nil
+  end
+  local ok, text = pcall(el.parameterizedAttributeValue, el, "AXStringForRange", range)
+  if ok and type(text) == "string" then
+    return text
+  end
+  local value = ax(el, "AXValue")
+  if type(value) == "string" then
+    return core.utf16Sub(value, range.loc, range.len)
+  end
+  return nil
+end
+
+-- A password field, or secure input on anywhere: never type there. If the
+-- check itself is not available, treat it as secure.
+local function isSecure(el)
+  local ok, on = pcall(hs.eventtap.isSecureInputEnabled)
+  if not ok or on ~= false then
+    return true
+  end
+  return ax(el, "AXRole") == "AXSecureTextField" or ax(el, "AXSubrole") == "AXSecureTextField"
+end
+
+-- Our pending text is still what the clipboard holds.
+local function clipIsOurs(s)
+  local ok, count = pcall(hs.pasteboard.changeCount)
+  return ok and s.clip ~= nil and count == s.clip.count
+end
+
+local function pendingOwner()
+  for s in pairs(finishing) do
+    if not s.dead and not s.delivering and clipIsOurs(s) then
+      return s
+    end
+  end
+  return nil
+end
+
+-- Where the paste went, read PASTE_SETTLE_SECONDS after the Cmd+V. Only a
+-- paste that can be read back as exactly our text, in the app that was
+-- frontmost at the key press, gives a target with ok = true.
+local function readTarget(pid, pasted)
+  local t = { ok = false, pid = pid, pasted = pasted }
+  if not pid then
+    t.why = "no frontmost app"
+    return t
+  end
+  local app = hs.application.applicationForPID(pid)
+  t.bundle = app and app:bundleID()
+  local win = hs.window.focusedWindow()
+  local winApp = win and win:application()
+  if not winApp or winApp:pid() ~= pid then
+    t.why = "focus left the app after the paste"
+    return t
+  end
+  t.winId = win:id()
+  local el = focusedElement()
+  if not el or axPid(el) ~= pid then
+    t.why = "no focused text element"
+    return t
+  end
+  if isSecure(el) then
+    t.why = "secure text"
+    return t
+  end
+  t.el = el
+  t.elWin = elementWindowId(el)
+  local range, why = core.pastedRange(ax(el, "AXSelectedTextRange"), pasted)
+  if not range then
+    t.why = why
+    return t
+  end
+  local text = readRange(el, range)
+  if text ~= pasted then
+    t.why = text == nil and "cannot read the pasted text back" or "the paste did not land as copied"
+    return t
+  end
+  t.range = range
+  t.ok = true
+  return t
+end
+
+-- Re-checks, when the full text is in, that the remembered spot is still the
+-- same one: same app, the window still there, the same element in it.
+local function checkTarget(t)
+  if not t or not t.ok then
+    return t
+  end
+  local function no(why)
+    return { ok = false, why = why }
+  end
+  local app = hs.application.applicationForPID(t.pid)
+  if not app or app:bundleID() ~= t.bundle then
+    return no("the app is gone")
+  end
+  local win = hs.window.get(t.winId)
+  local winApp = win and win:application()
+  if not winApp or winApp:pid() ~= t.pid then
+    return no("the window is gone")
+  end
+  if not axValid(t.el) or axPid(t.el) ~= t.pid then
+    return no("the text element is gone")
+  end
+  if t.elWin and elementWindowId(t.el) ~= t.elWin then
+    return no("the text element is in another window now")
+  end
+  if isSecure(t.el) then
+    return no("secure text")
+  end
+  return t
+end
+
+-- The Cmd+V watcher. It never changes or swallows the key (it always returns
+-- false); it only notes that our pending text was pasted, and where.
+local function onPasteKey(event)
+  if selfPasting then
+    return false
+  end
+  guard("paste watch", function()
+    if event:getKeyCode() ~= hs.keycodes.map.v then
+      return
+    end
+    local flags = event:getFlags()
+    if not flags.cmd or flags.alt or flags.ctrl then
+      return
+    end
+    local s = pendingOwner()
+    if not s then
+      return
+    end
+    s.pastes = s.pastes + 1
+    if s.pastes > 1 then
+      log("the pending text was pasted again: it will not be put in place")
+      return
+    end
+    local app = hs.application.frontmostApplication()
+    local pid = app and app:pid()
+    s.pasteReading = true
+    after(s, PASTE_SETTLE_SECONDS, function()
+      local t = readTarget(pid, s.clip.text)
+      s.target = t
+      log("paste seen: %s", t.ok and "target remembered" or ("not usable: " .. tostring(t.why)))
+      local function done()
+        s.pasteReading = false
+        maybeFinish(s)
+      end
+      if not t.ok or not cfg.aerospace then
+        done()
+        return
+      end
+      -- AeroSpace's id for the focused window, to focus it later. It is the
+      -- macOS window id; if the two ever disagree, the target is not used.
+      local args = { "list-windows", "--focused", "--format", "%{window-id}" }
+      local task = spawn(s, cfg.aerospace, args, function(code, out)
+        local id = code == 0 and tonumber((out or ""):match("%d+")) or nil
+        if id and id ~= t.winId then
+          log("AeroSpace window %d is not window %s", id, tostring(t.winId))
+          t.ok, t.why = false, "AeroSpace and macOS disagree on the window"
+        end
+        t.aerospaceId = id
+        done()
+      end)
+      if not task then
+        done()
+      end
+    end)
+  end)
+  return false
+end
+
+local function startPasteWatch()
+  if not cfg.lateInsert then
+    return
+  end
+  if not pasteTap then
+    pasteTap = hs.eventtap.new({ hs.eventtap.event.types.keyDown }, onPasteKey)
+  end
+  if not pasteTap:isEnabled() then
+    pasteTap:start()
+  end
+end
+
+-- Off as soon as no transcript is pending, so no key is watched for nothing.
+stopPasteWatch = function()
+  if not pasteTap then
+    return
+  end
+  for s in pairs(finishing) do
+    if not s.dead and not s.delivering and s.clip then
+      return
+    end
+  end
+  pasteTap:stop()
+end
+
+-- Focuses window `id` (through AeroSpace when there is one, so a window on
+-- another workspace works), and calls done(true) once macOS reports it as
+-- the focused window, or done(false) after FOCUS_WAIT_SECONDS.
+local function focusWindow(s, id, done)
+  local started = now()
+  local function wait()
+    local win = hs.window.focusedWindow()
+    if win and win:id() == id then
+      done(true)
+    elseif now() - started > FOCUS_WAIT_SECONDS then
+      done(false)
+    else
+      after(s, 0.05, wait)
+    end
+  end
+  if cfg.aerospace then
+    local task = spawn(s, cfg.aerospace, { "focus", "--window-id", tostring(id) }, function(code, _, err)
+      if code ~= 0 then
+        log("aerospace focus --window-id %d failed: %s", id, err)
+        done(false)
+        return
+      end
+      wait()
+    end)
+    if task then
+      return
+    end
+  end
+  local win = hs.window.get(id)
+  if win then
+    win:focus()
+  end
+  wait()
+end
+
+-- The fallback for apps whose text cannot be set through accessibility:
+-- focus the remembered window, check that the remembered element has focus,
+-- select the pasted text (or check the caret is right behind it), paste, and
+-- focus the previous window again. Nothing is pasted unless every check
+-- passes. done(placed, how or why, seconds the switch took).
+local function insertByKeys(s, t, full, rest, done)
+  local prev = hs.window.focusedWindow()
+  local prevId = prev and prev:id()
+  local started = clock()
+  local savedClip = not clipIsOurs(s) and hs.pasteboard.readAllData() or nil
+  local function back(placed, why)
+    local function report()
+      -- The clipboard ends with the full text, unless it held something
+      -- newer than our pending text: then that comes back.
+      if savedClip then
+        hs.pasteboard.writeAllData(savedClip)
+      else
+        hs.pasteboard.setContents(full)
+      end
+      local took = clock() - started
+      log("focus switch for the late insert took %.3f s", took)
+      done(placed, why, took)
+    end
+    if prevId and prevId ~= t.winId then
+      focusWindow(s, prevId, function(ok)
+        if not ok then
+          log("could not focus the previous window %d again", prevId)
+        end
+        report()
+      end)
+    else
+      report()
+    end
+  end
+  focusWindow(s, t.aerospaceId or t.winId, function(focused)
+    if not focused then
+      back(false, "could not focus the window")
+      return
+    end
+    local el = focusedElement()
+    if not el or not sameElement(el, t.el) then
+      back(false, "another element has focus")
+      return
+    end
+    if isSecure(el) then
+      back(false, "secure text")
+      return
+    end
+    local plan, why = core.keysPlan({
+      rangeSettable = axSettable(el, "AXSelectedTextRange"),
+      caret = ax(el, "AXSelectedTextRange"),
+      range = t.range,
+    })
+    if not plan then
+      back(false, why)
+      return
+    end
+    if plan == "select" then
+      axSet(el, "AXSelectedTextRange", t.range)
+      if not core.sameRange(ax(el, "AXSelectedTextRange"), t.range) or readRange(el, t.range) ~= t.pasted then
+        back(false, "could not select the pasted text")
+        return
+      end
+    end
+    hs.pasteboard.setContents(plan == "select" and full or rest)
+    selfPasting = s
+    hs.eventtap.keyStroke({ "cmd" }, "v", 0)
+    after(s, PASTE_LAND_SECONDS, function()
+      selfPasting = false
+      back(true, plan == "select" and "pasted over the partial text" or "pasted the rest")
+    end)
+  end)
+end
+
+-- Puts the rest in at the remembered spot: through accessibility first,
+-- without moving focus; else by keystrokes. done(placed, how or why, seconds).
+local function insertLate(s, t, full, done)
+  local rest = core.remainder(full, t.pasted)
+  local el = t.el
+  local plan, why = core.insertPlan({
+    secure = isSecure(el),
+    rangeText = readRange(el, t.range),
+    pasted = t.pasted,
+    settable = axSettable(el, "AXSelectedTextRange") and axSettable(el, "AXSelectedText"),
+  })
+  if not plan then
+    done(false, why)
+    return
+  end
+  if plan == "ax" then
+    local started = clock()
+    if axSet(el, "AXSelectedTextRange", t.range) and axSet(el, "AXSelectedText", full) then
+      local n = core.utf16Len(full)
+      if readRange(el, { loc = t.range.loc, len = n }) == full then
+        axSet(el, "AXSelectedTextRange", { loc = t.range.loc + n, len = 0 })
+        done(true, "accessibility", clock() - started)
+        return
+      end
+    end
+    -- It did not take. Typing is only safe if the pasted text is untouched.
+    if readRange(el, t.range) ~= t.pasted then
+      done(false, "the text changed while it was being put in")
+      return
+    end
+    log("accessibility did not take the text; trying keystrokes")
+  end
+  insertByKeys(s, t, full, rest, done)
+end
+
+-- ---------------------------------------------------------------------------
+-- Finishing
+
+-- What happens to the full transcript in "clipboard" mode.
+local function deliverClipboard(s, text, done)
+  if s.lost > 0 or s.serverGone then
+    local dir = s.keptDir
+    if dir then
+      writeFile(dir .. "/transcript.txt", text .. "\n")
+    end
+    if text ~= "" then
+      hs.pasteboard.setContents(text)
+    end
+    local home = os.getenv("HOME") or ""
+    local shown = dir and home ~= "" and dir:sub(1, #home) == home and "~" .. dir:sub(#home + 1) or dir
+    hs.alert.show(core.lostMessage(text, s.lost, s.goneWhy, shown), 8)
+    done()
+    return
+  end
+  if not s.clip then
+    copyText(text)
+    done()
+    return
+  end
+  local target = checkTarget(s.target)
+  local action, msg = core.lateAction({
+    enabled = cfg.lateInsert,
+    pastes = s.pastes,
+    target = target,
+    full = text,
+    pasted = s.clip.text,
+  })
+  if target and not target.ok then
+    log("late insert not possible: %s", tostring(target.why))
+  end
+  if action == "insert" then
+    insertLate(s, target, text, function(placed, how, took)
+      if placed then
+        log("late insert done (%s)", how)
+        if clipIsOurs(s) then
+          hs.pasteboard.setContents(text)
+        end
+        hs.alert.show(core.placedMessage(text, took), 2)
+      else
+        log("late insert not done: %s", tostring(how))
+        hs.pasteboard.setContents(text)
+        hs.alert.show(core.COULD_NOT_PLACE, 3)
+      end
+      done()
+    end)
+    return
+  end
+  if text == "" then
+    hs.alert.show("Nothing heard")
+  elseif action == "done" or (text == s.clip.text and clipIsOurs(s)) then
+    -- The clipboard already holds the whole transcript.
+    if s.clip.pending then
+      hs.alert.show(core.copiedMessage(text), 2)
+    end
+  else
+    hs.pasteboard.setContents(text)
+    hs.alert.show(msg or core.copiedMessage(text), 2)
+  end
+  done()
+end
+
+-- Delivers the full transcript, once, and ends the session. It is reached
+-- when every segment is in, or given up after a real failure. Whatever fails
+-- inside, the text still goes on the clipboard and the session is cleaned up.
 local function finish(s)
   if s.dead or s.delivering then
     return
   end
   s.delivering = true
-  local text, missing = currentText(s)
-  local failed = s.failed
-  guard("deliver", function()
-    if text == "" then
-      if failed > 0 then
-        hs.alert.show("Dictation: whisper failed (see console)")
-      else
+  guard("paste watch", stopPasteWatch)
+  local ok, text = pcall(core.joinFinals, s.segs)
+  if not ok then
+    log("could not build the transcript: %s", tostring(text))
+    text = ""
+  end
+  local finished = false
+  local function done()
+    if not finished then
+      finished = true
+      cleanup(s)
+    end
+  end
+  local delivered = guard("deliver", function()
+    if cfg.output == "paste" and s.lost == 0 and not s.serverGone then
+      if text == "" then
         hs.alert.show("Nothing heard")
+      else
+        pasteInto(s, text)
       end
-      return
-    end
-    if cfg.output == "paste" then
-      pasteInto(s, text)
+      done()
     else
-      copyText(text, missing)
-    end
-    if failed > 0 then
-      hs.alert.show(string.format("Dictation: %d segment(s) failed (see console)", failed), 3)
+      deliverClipboard(s, text, done)
     end
   end)
-  guard("stop sound", function()
-    play("stop")
-  end)
-  cleanup(s)
+  if not delivered then
+    guard("fallback copy", function()
+      if text ~= "" then
+        hs.pasteboard.setContents(text)
+      end
+    end)
+    done()
+  end
 end
 
 maybeFinish = function(s)
-  if s.state == "finishing" and s.audioDone and #s.queue == 0 and not s.finalBusy then
+  if
+    s.state == "finishing"
+    and s.audioDone
+    and #s.queue == 0
+    and not s.finalBusy
+    and not s.waiting
+    and not s.pasteReading
+  then
     finish(s)
   end
 end
 
--- Stops recording. ffmpeg is interrupted so it writes its last chunk, and the
--- last segment gets FINISH_DEADLINE_SECONDS to be transcribed. The deadline is
--- a plain timer armed first, so it does not depend on ffmpeg, curl or anything
--- else calling back. Also used by the 24 h stop, the disk guard and a lost mic,
--- with a reason.
+-- At stop: the final text so far goes on the clipboard at once, marked
+-- pending while words are still out, and the paste watch starts.
+local function copyPending(s)
+  local text = core.joinFinals(s.segs)
+  local pending = next(pendingSegments(s)) ~= nil
+  if text == "" and not pending then
+    return -- nothing heard so far and nothing coming: finish says so
+  end
+  local data = { ["public.utf8-plain-text"] = text }
+  if pending then
+    data[PENDING_TYPE] = "1"
+  end
+  if not hs.pasteboard.writeAllData(data) then
+    hs.pasteboard.setContents(text)
+  end
+  s.clip = { text = text, count = hs.pasteboard.changeCount(), pending = pending }
+  hs.alert.show(pending and core.pendingMessage(text) or core.copiedMessage(text), 2)
+  startPasteWatch()
+end
+
+-- Stops recording: the stop sound plays and the overlay goes at once, ffmpeg
+-- is interrupted so it writes its last chunk, and what is final so far is
+-- copied. The session then finishes in the background, with no deadline,
+-- while a new one can already start. Also used by the 24 h stop, the disk
+-- guard and a lost mic, with a reason.
 local function stop(s, reason)
   if s.state ~= "recording" then
     return
   end
   s.state = "finishing"
   s.stoppedAt = now()
-  s.deadlineTimer = after(s, FINISH_DEADLINE_SECONDS, function()
-    log("finish deadline reached")
-    finish(s)
-  end)
+  if session == s then
+    session = nil
+  end
+  finishing[s] = true
+  guard("stop sound", play, "stop")
   for _, t in ipairs({ s.pollTimer, s.interimTimer, s.diskTimer, s.maxTimer, s.elapsedTimer }) do
     guard("cancel timer", cancel, s, t)
+  end
+  if s.overlay then
+    local overlay = s.overlay
+    s.overlay = nil
+    guard("delete overlay", function()
+      overlay:delete()
+    end)
   end
   if reason then
     guard("alert", hs.alert.show, reason, 4)
   end
-  render(s)
   if s.ffmpeg then
     guard("interrupt ffmpeg", function()
       if s.ffmpeg:isRunning() then
@@ -739,18 +1369,28 @@ local function stop(s, reason)
       end
     end)
   end
+  if cfg.output ~= "paste" then
+    guard("copy pending text", copyPending, s)
+  end
 end
 
--- Gives up waiting: delivers what we have now.
-abort = function(s)
+-- whisper-server is gone for good: stop recording if we still are, keep the
+-- audio of every segment not transcribed yet, and finish with what is there.
+abort = function(s, why)
   if s.dead then
     return
   end
+  log("giving up on whisper: %s", why)
   if s.state == "starting" then
+    hs.alert.show("Dictation: " .. why, 4)
     cleanup(s)
     return
   end
-  finish(s)
+  s.serverGone = true
+  s.goneWhy = s.goneWhy or why
+  stop(s)
+  pumpFinal(s)
+  maybeFinish(s)
 end
 
 local function onFfmpegExit(s, code, err)
@@ -897,7 +1537,8 @@ local function start()
     queue = {}, -- closed segments waiting for their final text, in order
     nextChunk = 0,
     interimCount = 0,
-    failed = 0,
+    lost = 0, -- segments not transcribed (their audio kept when possible)
+    pastes = 0, -- Cmd+V of our pending text seen
     app = hs.application.frontmostApplication(),
     window = hs.window.focusedWindow(),
   }
@@ -931,11 +1572,9 @@ function M.toggle()
     s = nil
   end
   if not s then
-    start()
+    start() -- earlier sessions may still be finishing: they carry on
   elseif s.state == "recording" then
     stop(s)
-  elseif s.state == "finishing" then
-    abort(s) -- a press while finishing: copy at once
   else
     hs.alert.show("Dictation: starting…")
   end
@@ -1023,6 +1662,11 @@ function M.start(config)
   cfg.microphones = cfg.microphones or {}
   cfg.interimSeconds = cfg.interimSeconds or 1.5
   cfg.output = cfg.output == "paste" and "paste" or "clipboard"
+  cfg.lateInsert = cfg.lateInsert ~= false
+  if cfg.aerospace and not hs.fs.attributes(cfg.aerospace) then
+    log("no AeroSpace at %s: windows are focused through macOS", cfg.aerospace)
+    cfg.aerospace = nil
+  end
   sounds.start = hs.sound.getByName("Tink")
   sounds.stop = hs.sound.getByName("Pop")
 
@@ -1037,18 +1681,40 @@ function M.start(config)
   -- Hammerspoon reload or quit: leave nothing running or on disk.
   local previous = hs.shutdownCallback
   hs.shutdownCallback = function()
+    -- A reload cannot wait for whisper. Sessions still finishing keep the
+    -- audio of their unfinished segments (see keepAudio). The newest session
+    -- copies its finished segments, plus the open one's preview text.
+    local all, newest = {}, nil
+    for s in pairs(finishing) do
+      table.insert(all, s)
+      if not newest or (s.stoppedAt or 0) > (newest.stoppedAt or 0) then
+        newest = s
+      end
+    end
     if session then
-      -- A reload while recording or finishing copies the finished segments, and
-      -- the open one's preview text when there is one.
+      table.insert(all, session)
+      newest = session
+    end
+    for _, s in ipairs(all) do
+      guard("shutdown keep", function()
+        for _, job in ipairs(s.queue) do
+          keepAudio(s, job)
+        end
+        s.queue = {}
+      end)
+    end
+    if newest then
       guard("shutdown copy", function()
         if cfg.output ~= "paste" then
-          local text, missing = currentText(session)
+          local text, missing = currentText(newest)
           if text ~= "" then
             copyText(text, missing)
           end
         end
       end)
-      cleanup(session)
+    end
+    for _, s in ipairs(all) do
+      cleanup(s)
     end
     if previous then
       previous()

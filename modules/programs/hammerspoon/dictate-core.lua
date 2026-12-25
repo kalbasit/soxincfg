@@ -443,4 +443,205 @@ function Tap:feed(now, touches)
   return false
 end
 
+-- ---------------------------------------------------------------------------
+-- Late insert: the pure decisions behind "paste now, the rest follows".
+--
+-- At stop, the clipboard gets the final text so far (joinFinals), and the
+-- transcript finishes in the background. Final text never changes once it is
+-- in and later segments are only appended, so what was put on the clipboard
+-- is always a prefix of the full transcript, and the missing words are
+-- exactly what follows it.
+
+M.COULD_NOT_PLACE = "Full transcript copied; it could not be put in place"
+
+-- Length of a UTF-8 string in UTF-16 code units, the unit of accessibility
+-- text ranges (NSString). nil if the string is not valid UTF-8.
+function M.utf16Len(s)
+  local n = 0
+  local ok = pcall(function()
+    for _, c in utf8.codes(s) do
+      n = n + (c > 0xFFFF and 2 or 1)
+    end
+  end)
+  return ok and n or nil
+end
+
+-- The part of `s` at UTF-16 offset `loc` (0-based), `len` units long, as
+-- UTF-8. nil if the range is outside `s`, splits a surrogate pair, or `s` is
+-- not valid UTF-8.
+function M.utf16Sub(s, loc, len)
+  if loc < 0 or len < 0 then
+    return nil
+  end
+  local units, first, last = 0, nil, nil
+  local ok = pcall(function()
+    for pos, c in utf8.codes(s) do
+      if units == loc then
+        first = pos
+      end
+      if units == loc + len then
+        last = pos
+      end
+      units = units + (c > 0xFFFF and 2 or 1)
+    end
+  end)
+  if not ok then
+    return nil
+  end
+  if units == loc then
+    first = #s + 1
+  end
+  if units == loc + len then
+    last = #s + 1
+  end
+  if not first or not last then
+    return nil
+  end
+  return s:sub(first, last - 1)
+end
+
+-- The words still to come: what follows `pasted` in `full`. nil if `full`
+-- does not start with `pasted`, so there is no safe way to append.
+function M.remainder(full, pasted)
+  if full:sub(1, #pasted) ~= pasted then
+    return nil
+  end
+  return full:sub(#pasted + 1)
+end
+
+-- Where a paste of `pasted` landed, from the selection just after it: the
+-- caret (a range of length 0) right behind the pasted text. Returns the
+-- pasted range {loc=, len=} in UTF-16 units, or nil and why not.
+function M.pastedRange(caret, pasted)
+  if type(caret) ~= "table" or type(caret.loc) ~= "number" or type(caret.len) ~= "number" then
+    return nil, "no caret"
+  end
+  if caret.len ~= 0 then
+    return nil, "text is selected after the paste"
+  end
+  local n = M.utf16Len(pasted)
+  if not n then
+    return nil, "the text is not UTF-8"
+  end
+  if caret.loc < n then
+    return nil, "the caret is before the pasted text"
+  end
+  return { loc = caret.loc - n, len = n }
+end
+
+local function sameRange(a, b)
+  return type(a) == "table" and type(b) == "table" and a.loc == b.loc and a.len == b.len
+end
+M.sameRange = sameRange
+
+-- What to do when the full transcript is in. `o`:
+--   enabled  the late insert is on
+--   lost     some audio could not be transcribed (its file was kept)
+--   pastes   how many times our pending text was pasted
+--   target   the remembered paste, {ok=bool, why=string}, or nil
+--   full     the full transcript; pasted: what was on the clipboard
+-- Returns "copy" (the full text goes on the clipboard) or "insert" (put the
+-- rest in at the remembered spot), and the message to show.
+function M.lateAction(o)
+  if o.lost then
+    return "copy", nil
+  end
+  if not o.enabled or (o.pastes or 0) == 0 then
+    return "copy", M.copiedMessage(o.full)
+  end
+  if o.pastes > 1 then
+    return "copy", M.COULD_NOT_PLACE .. " (it was pasted more than once)"
+  end
+  if not o.target or not o.target.ok then
+    return "copy", M.COULD_NOT_PLACE
+  end
+  local rest = M.remainder(o.full, o.pasted)
+  if rest == nil then
+    return "copy", M.COULD_NOT_PLACE
+  end
+  if rest == "" then
+    return "done", nil -- nothing was missing after all
+  end
+  return "insert", nil
+end
+
+-- How to put the rest in without moving focus, through accessibility. `o`:
+--   secure       the element is a password field, or secure input is on
+--   rangeText    the text now in the remembered pasted range (nil: unreadable)
+--   pasted       what was pasted
+--   settable     AXSelectedTextRange and AXSelectedText are both settable
+-- Returns "ax" (set the range, then the text), "keys" (focus the window and
+-- paste), or nil and the reason not to insert at all.
+function M.insertPlan(o)
+  if o.secure then
+    return nil, "secure text"
+  end
+  if o.rangeText == nil then
+    return nil, "cannot read the pasted text back"
+  end
+  if o.rangeText ~= o.pasted then
+    return nil, "the pasted text has changed"
+  end
+  if o.settable then
+    return "ax"
+  end
+  return "keys"
+end
+
+-- Once the remembered window has focus again, how to paste. `o`:
+--   rangeSettable  AXSelectedTextRange can be set
+--   caret          the selection now (nil: unreadable)
+--   range          the remembered pasted range
+-- "select": select the pasted text and paste the full transcript over it;
+-- "append": the caret is still right behind the pasted text, paste the rest
+-- there; nil and why: the caret cannot be proven to be in place.
+function M.keysPlan(o)
+  if o.rangeSettable then
+    return "select"
+  end
+  if sameRange(o.caret, { loc = o.range.loc + o.range.len, len = 0 }) then
+    return "append"
+  end
+  return nil, "the caret has moved"
+end
+
+-- The alert shown at stop while the rest is still being transcribed.
+function M.pendingMessage(text)
+  local n = M.wordCount(text)
+  if n == 0 then
+    return "Still transcribing: paste where it goes, the text will follow"
+  end
+  return string.format("Copied %d word%s, the rest will follow", n, n == 1 and "" or "s")
+end
+
+-- The alert once the rest is in place; `took` is how long the focus switch
+-- (if any) took, in seconds.
+function M.placedMessage(text, took)
+  local n = M.wordCount(text)
+  local msg = string.format("Transcript complete, %d word%s, put in place", n, n == 1 and "" or "s")
+  if took and took >= 0.05 then
+    msg = msg .. string.format(" (%.1f s)", took)
+  end
+  return msg
+end
+
+-- The alert when whisper could not transcribe everything: plain about what
+-- happened, what is on the clipboard and where the rest of the audio is.
+function M.lostMessage(text, lost, why, dir)
+  local parts = { "Dictation: " .. (why or "whisper failed") .. "." }
+  local n = M.wordCount(text)
+  if n > 0 then
+    table.insert(parts, string.format("%d word%s copied.", n, n == 1 and "" or "s"))
+  end
+  if lost > 0 then
+    if dir then
+      table.insert(parts, string.format("%d part%s not transcribed; the audio is in %s", lost, lost == 1 and "" or "s",
+        dir))
+    else
+      table.insert(parts, string.format("%d part%s could not be transcribed or saved", lost, lost == 1 and "" or "s"))
+    end
+  end
+  return table.concat(parts, " ")
+end
+
 return M

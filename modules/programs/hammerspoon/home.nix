@@ -39,9 +39,13 @@ let
         ;
       model = "${cfg.dictate.model}";
       trackpadTap = cfg.dictate.trackpadTap.enable;
+      lateInsert = cfg.dictate.lateInsert.enable;
       ffmpeg = lib.getExe' cfg.dictate.ffmpegPackage "ffmpeg";
       whisperServer = lib.getExe' pkgs.whisper-cpp "whisper-server";
       curl = lib.getExe pkgs.curl;
+    }
+    // lib.optionalAttrs (cfg.dictate.lateInsert.aerospace != null) {
+      inherit (cfg.dictate.lateInsert) aerospace;
     }
     // lib.optionalAttrs cfg.dictate.server.alwaysOn {
       serverUrl = "http://127.0.0.1:${toString cfg.dictate.server.port}";
